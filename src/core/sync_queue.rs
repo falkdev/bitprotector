@@ -273,9 +273,7 @@ fn heartbeat_if_due(
     match repo.heartbeat_sync_processing_lock() {
         Ok(true) => true,
         Ok(false) => {
-            tracing::error!(
-                "Sync processing lock was reclaimed by another invocation; stopping"
-            );
+            tracing::error!("Sync processing lock was reclaimed by another invocation; stopping");
             lock_lost.store(true, Ordering::SeqCst);
             false
         }
