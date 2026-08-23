@@ -237,6 +237,54 @@ pub fn process_item(repo: &Repository, item: &SyncQueueItem) -> anyhow::Result<(
 /// process that exited (or panicked) without releasing it.
 const PROCESSING_LOCK_STALE_AFTER_SECS: i64 = 300;
 
+/// How often to refresh the processing lock while draining the queue. Kept
+/// well under `PROCESSING_LOCK_STALE_AFTER_SECS` so a batch that takes a
+/// while to process (large files, many items) doesn't go long enough
+/// without a heartbeat for another invocation to reclaim the lock as stale.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Refresh the cross-process lock at most once per `HEARTBEAT_INTERVAL`.
+///
+/// Returns `false` once the lock is confirmed lost (reclaimed by another
+/// invocation, or the refresh failed), latching `lock_lost` so all callers
+/// — including other drive-pair threads sharing this flag — stop instead of
+/// continuing to process items alongside the new lock holder.
+fn heartbeat_if_due(
+    last_heartbeat_at: &Mutex<Option<Instant>>,
+    repo: &Repository,
+    lock_lost: &AtomicBool,
+) -> bool {
+    if lock_lost.load(Ordering::SeqCst) {
+        return false;
+    }
+
+    let now = Instant::now();
+    let mut last = last_heartbeat_at.lock().unwrap();
+    let due = match *last {
+        None => true,
+        Some(l) => now.saturating_duration_since(l) >= HEARTBEAT_INTERVAL,
+    };
+    if !due {
+        return true;
+    }
+    *last = Some(now);
+    drop(last);
+
+    match repo.heartbeat_sync_processing_lock() {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::error!("Sync processing lock was reclaimed by another invocation; stopping");
+            lock_lost.store(true, Ordering::SeqCst);
+            false
+        }
+        Err(e) => {
+            tracing::error!("Failed to heartbeat sync processing lock: {}", e);
+            lock_lost.store(true, Ordering::SeqCst);
+            false
+        }
+    }
+}
+
 /// RAII guard that releases the cross-process sync-processing lock on drop,
 /// including on early `?` returns or panics inside `process_all_pending`.
 struct ProcessingLockGuard<'a> {
@@ -289,9 +337,13 @@ pub fn process_all_pending(
     let page_size: i64 = 1000;
     let mut processed = 0u32;
     let last_progress_published_at = Mutex::new(None::<Instant>);
+    let last_heartbeat_at = Mutex::new(None::<Instant>);
+    let lock_lost = AtomicBool::new(false);
     loop {
         // Refresh the lock so a long-running pass isn't reclaimed as stale.
-        repo.heartbeat_sync_processing_lock()?;
+        if !heartbeat_if_due(&last_heartbeat_at, repo, &lock_lost) {
+            break;
+        }
 
         // Check global pause flag / deadline before fetching another batch so
         // a paused/expired run doesn't spin fetching the same items forever.
@@ -327,6 +379,8 @@ pub fn process_all_pending(
             for group_items in groups.into_values() {
                 let processed_this_pass = &processed_this_pass;
                 let last_progress_published_at = &last_progress_published_at;
+                let last_heartbeat_at = &last_heartbeat_at;
+                let lock_lost = &lock_lost;
                 scope.spawn(move || {
                     for item in &group_items {
                         if item.action == "user_action_required" {
@@ -343,6 +397,12 @@ pub fn process_all_pending(
                                 break;
                             }
                         }
+                        // Keep the lock fresh even mid-batch, so a long run
+                        // of large transfers isn't reclaimed as stale by
+                        // another invocation while still in progress.
+                        if !heartbeat_if_due(last_heartbeat_at, repo, lock_lost) {
+                            break;
+                        }
                         if let Err(e) = process_item(repo, item) {
                             tracing::error!("Error processing sync queue item {}: {}", item.id, e);
                         }
@@ -357,6 +417,12 @@ pub fn process_all_pending(
             }
         });
         processed += processed_this_pass.load(Ordering::SeqCst);
+
+        // Stop if the lock was reclaimed by another invocation mid-pass;
+        // continuing would race with the new holder.
+        if lock_lost.load(Ordering::SeqCst) {
+            break;
+        }
 
         // Guard against an infinite loop if every remaining item is
         // user_action_required (those items are never processed, so the pending
