@@ -2631,21 +2631,34 @@ impl Repository {
 
     /// Refresh the sync-processing lock's timestamp so a long-running run
     /// isn't reclaimed as stale/abandoned by another invocation.
-    pub fn heartbeat_sync_processing_lock(&self) -> anyhow::Result<()> {
+    ///
+    /// Scoped to the current process's PID: if another process has since
+    /// reclaimed the lock (e.g. after a stale window elapsed), this is a
+    /// no-op and returns `false` so the caller can stop instead of
+    /// refreshing — and later releasing — the *new* holder's lock.
+    pub fn heartbeat_sync_processing_lock(&self) -> anyhow::Result<bool> {
         let conn = self.conn()?;
-        conn.execute(
-            "UPDATE sync_settings SET processing_locked_at = datetime('now') WHERE id = 1",
-            [],
+        let pid = std::process::id() as i64;
+        let affected = conn.execute(
+            "UPDATE sync_settings SET processing_locked_at = datetime('now')
+             WHERE id = 1 AND processing_locked_by_pid = ?1",
+            rusqlite::params![pid],
         )?;
-        Ok(())
+        Ok(affected > 0)
     }
 
     /// Release the exclusive sync-processing lock.
+    ///
+    /// Scoped to the current process's PID so this only clears a lock this
+    /// process still owns; if it was already reclaimed by another
+    /// invocation, this is a no-op rather than clearing the new holder's lock.
     pub fn release_sync_processing_lock(&self) -> anyhow::Result<()> {
         let conn = self.conn()?;
+        let pid = std::process::id() as i64;
         conn.execute(
-            "UPDATE sync_settings SET processing_locked_at = NULL, processing_locked_by_pid = NULL WHERE id = 1",
-            [],
+            "UPDATE sync_settings SET processing_locked_at = NULL, processing_locked_by_pid = NULL
+             WHERE id = 1 AND processing_locked_by_pid = ?1",
+            rusqlite::params![pid],
         )?;
         Ok(())
     }
@@ -3502,6 +3515,44 @@ mod tests {
 
         repo.release_sync_processing_lock().unwrap();
         assert!(repo.try_acquire_sync_processing_lock(300).unwrap());
+    }
+
+    #[test]
+    fn test_heartbeat_and_release_scoped_to_owning_pid() {
+        let repo = make_repo();
+
+        // Acquire the lock as ourselves, then simulate another process
+        // reclaiming it (e.g. after a stale window elapsed) by overwriting
+        // the holder PID directly.
+        assert!(repo.try_acquire_sync_processing_lock(300).unwrap());
+        let conn = repo.conn().unwrap();
+        let other_pid = std::process::id() as i64 + 1;
+        conn.execute(
+            "UPDATE sync_settings SET processing_locked_by_pid = ?1 WHERE id = 1",
+            rusqlite::params![other_pid],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Our heartbeat must not refresh a lock we no longer own, and must
+        // report that the lock is lost.
+        assert!(!repo.heartbeat_sync_processing_lock().unwrap());
+
+        // Our release must not clear the new holder's lock either.
+        repo.release_sync_processing_lock().unwrap();
+        let conn = repo.conn().unwrap();
+        let held_by: Option<i64> = conn
+            .query_row(
+                "SELECT processing_locked_by_pid FROM sync_settings WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            held_by,
+            Some(other_pid),
+            "release must not clear a lock owned by another pid"
+        );
     }
 
     #[test]
