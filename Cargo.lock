@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "bitprotector"
-version = "1.0.0-beta4"
+version = "1.0.0-beta5"
 dependencies = [
  "actix-cors",
  "actix-files",
