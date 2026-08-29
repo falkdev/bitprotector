@@ -126,10 +126,14 @@ done
     local integrity_condition
     integrity_condition="$(cat <<CHECK
 RESP=\$(curl -sk -H 'Authorization: Bearer ${token}' 'https://localhost:8443/api/v1/integrity/runs/latest?issues_only=false&page=1&per_page=1')
-echo "\$RESP" | jq -e '.run != null and .run.trigger == "scheduler" and (.run.status == "completed" or .run.status == "stopped" or .run.status == "failed")' >/dev/null
+STATUS=\$(echo "\$RESP" | jq -r '.run.status // "null"')
+WORKERS=\$(echo "\$RESP" | jq -r '(.run.active_workers // 0)')
+echo "\$RESP" | jq -e '.run != null and .run.trigger == "scheduler"' >/dev/null &&
+{ [ "\$STATUS" = "completed" ] || [ "\$STATUS" = "stopped" ] || [ "\$STATUS" = "failed" ]; } &&
+[ "\$WORKERS" -eq 0 ]
 CHECK
 )"
-    poll_until "scheduled-load-01 scheduler integrity produced a terminal run" 420 "${integrity_condition}"
+    poll_until "scheduled-load-01 scheduler integrity reached a terminal state with zero active workers" 420 "${integrity_condition}"
 
     local latest
     latest="$(api_json GET '/integrity/runs/latest?issues_only=false&page=1&per_page=1' "${token}")"
